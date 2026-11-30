@@ -17,7 +17,7 @@ static const uint8_t RX = 44;
 
 // ── I2C  (SDA=8, SCL=18)  -> OLED SSD1106G + PN532 + Si5351 ─────────────────
 #define GROVE_SDA 8
-#define GROVE_SCL 18
+#define GROVE_SCL 9
 
 // Si5351 clock generator (I2C addr 0x60, same bus)
 #define HAS_SI5351 1
@@ -42,7 +42,7 @@ static const uint8_t SS   = SPI_SS_PIN;
 #ifndef USE_CC1101_VIA_SPI
 #define USE_CC1101_VIA_SPI
 #endif
-#define CC1101_GDO0_PIN  9
+#define CC1101_GDO0_PIN  18
 #define CC1101_SS_PIN    10
 #ifndef CC1101_MOSI_PIN
 #define CC1101_MOSI_PIN  SPI_MOSI_PIN
@@ -84,7 +84,7 @@ static const uint8_t SS   = SPI_SS_PIN;
 #ifndef USE_NRF24_VIA_SPI
 #define USE_NRF24_VIA_SPI
 #endif
-#define NRF24_CE_PIN   4
+#define NRF24_CE_PIN   40
 #define NRF24_SS_PIN   5
 #ifndef NRF24_MOSI_PIN
 #define NRF24_MOSI_PIN SPI_MOSI_PIN
@@ -117,15 +117,16 @@ static const uint8_t SS   = SPI_SS_PIN;
 #define BUZZ_PIN 47
 
 // ── Buttons (active-LOW, wired to GND, internal pull-up) ────────────────────
-#define HAS_5_BUTTONS
+// #define HAS_5_BUTTONS
+#define HAS_BTN 1
 #define BTN_ALIAS "\"OK\""
-#define SEL_BTN  40   // OK / SEL
-#define UP_BTN   15   // UP
-#define DW_BTN   16   // DOWN
-#define L_BTN    38   // LEFT  (PrevPress)
-#define R_BTN    39   // RIGHT (NextPress)
-#define ESC_BTN  41   // BACK / ESC
-#define BTN_ACT  LOW
+#define SEL_BTN  4    // Chân SIG của TTP223
+#define UP_BTN   -1
+#define DW_BTN   -1
+#define L_BTN    -1
+#define R_BTN    -1
+#define ESC_BTN  -1
+#define BTN_ACT  HIGH
 
 // ── OLED SSD1106G / SH1106 (1.3", 128×64, I2C) ───────────────────────────────
 #define HAS_SCREEN  1
