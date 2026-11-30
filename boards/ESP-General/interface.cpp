@@ -1,7 +1,6 @@
 #include "core/display.h" // drawStatusBar(), requestCompactMenuRedraw()
 #include "core/powerSave.h"
 #include "core/utils.h"
-#include "ok_button.h"
 #include <Wire.h>
 #include <driver/rtc_io.h>
 #include <interface.h>
@@ -13,8 +12,6 @@
 void _setup_gpio() {
     // Start I2C: shared bus for OLED (0x3C) + PN532 (0x24) + Si5351 (0x60)
     Wire.begin(GROVE_SDA, GROVE_SCL);
-    // Fast-mode I2C (400kHz): speeds up OLED rendering. All devices on the
-    // bus (SH1106, PN532, Si5351) support 400kHz.
     Wire.setClock(400000);
 
     // Hold SPI chip-select pins high to avoid bus contention
@@ -23,7 +20,6 @@ void _setup_gpio() {
     pinMode(NRF24_SS_PIN, OUTPUT);
     digitalWrite(NRF24_SS_PIN, HIGH);
 #ifdef NRF24_2_SS_PIN
-    // Radio 2 shares MISO: a floating/LOW CSN can corrupt radio 1's first probe.
     pinMode(NRF24_2_SS_PIN, OUTPUT);
     digitalWrite(NRF24_2_SS_PIN, HIGH);
 #endif
@@ -36,15 +32,26 @@ void _setup_gpio() {
     pinMode(SDCARD_CS, OUTPUT);
     digitalWrite(SDCARD_CS, HIGH);
 
-    // EXT0 wake-up leaves UP in RTC mode; return it to the digital GPIO driver.
+    // Đưa chân TTP223 (GPIO 4) về chế độ GPIO số thông thường và đọc INPUT thường
+    rtc_gpio_deinit(static_cast<gpio_num_t>(SEL_BTN));
+    pinMode(SEL_BTN, INPUT);
+
+#if UP_BTN >= 0
     rtc_gpio_deinit(static_cast<gpio_num_t>(UP_BTN));
-    // Buttons: active-LOW, internal pull-up
-    pinMode(SEL_BTN, INPUT_PULLUP);
-    pinMode(UP_BTN,  INPUT_PULLUP);
-    pinMode(DW_BTN,  INPUT_PULLUP);
-    pinMode(L_BTN,   INPUT_PULLUP);
-    pinMode(R_BTN,   INPUT_PULLUP);
+    pinMode(UP_BTN, INPUT_PULLUP);
+#endif
+#if DW_BTN >= 0
+    pinMode(DW_BTN, INPUT_PULLUP);
+#endif
+#if L_BTN >= 0
+    pinMode(L_BTN, INPUT_PULLUP);
+#endif
+#if R_BTN >= 0
+    pinMode(R_BTN, INPUT_PULLUP);
+#endif
+#if ESC_BTN >= 0
     pinMode(ESC_BTN, INPUT_PULLUP);
+#endif
 
     // Mark CC1101 as the default RF module
     bruceConfigPins.rfModule = CC1101_SPI_MODULE;
@@ -53,7 +60,6 @@ void _setup_gpio() {
 
 /***************************************************************************************
 ** Function name: getBattery()
-** Description:   No battery present, always return 0
 ***************************************************************************************/
 int getBattery() { return 0; }
 
@@ -64,88 +70,140 @@ bool isCharging() { return false; }
 
 /***************************************************************************************
 ** Function name: _setBrightness()
-** Description:   OLED has no built-in brightness control
 ***************************************************************************************/
 void _setBrightness(uint8_t brightval) { (void)brightval; }
 
 /***************************************************************************************
 ** Function name: InputHandler()
-** Description:   6 buttons: UP, DOWN, LEFT, RIGHT, OK(SEL), BACK(ESC)
-**                Active-LOW - all buttons wired to GND, internal pull-up enabled
-**                Tap OK to select; hold OK for 800 ms to go back once.
+** Description:   1 nút cảm ứng TTP223 (GPIO 4) với 4 cử chỉ:
+**                - Bấm 1 cái (< 1s): Lựa / Xuống (NextPress / DownPress)
+**                - Bấm đúp (2 cái trong 320ms): Quay lại mục trên (PrevPress / UpPress)
+**                - Giữ 1 giây (1.0s - 1.9s rồi thả): Enter (SelPress)
+**                - Giữ đủ 2 giây (>= 2.0s): Back ngay lập tức (EscPress)
 ***************************************************************************************/
 void InputHandler(void) {
-    static unsigned long tm = 0;
-    static OkButtonGesture ok;
-    static bool okWasDown = false;
-    static bool suppressOk = false;
+    static bool lastRawState = false;
+    static bool stableState = false;
+    static unsigned long lastDebounceTime = 0;
+
+    static unsigned long pressStartTime = 0;
+    static bool isHolding = false;
+    static bool backTriggered = false;
+    static bool suppressTouch = false;
+
+    static uint8_t tapCount = 0;
+    static unsigned long lastTapReleaseTime = 0;
+
+    const unsigned long DEBOUNCE_MS = 25;
+    const unsigned long DOUBLE_TAP_WINDOW = 320;
+    const unsigned long ENTER_HOLD_MS = 1000;
+    const unsigned long BACK_HOLD_MS = 2000;
+
     const uint32_t now = millis();
+    bool rawState = (digitalRead(SEL_BTN) == BTN_ACT);
 
-    const auto action = ok.update(digitalRead(SEL_BTN) == BTN_ACT, now);
-    if (ok.pressed() && !okWasDown) suppressOk = wakeUpScreen();
-    okWasDown = ok.pressed();
-    if (action != OkButtonGesture::Action::None && !suppressOk && !wakeUpScreen()) {
-        AnyKeyPress = true;
-        if (action == OkButtonGesture::Action::Back) EscPress = true;
-        else SelPress = true;
+    // Chống nhiễu tín hiệu
+    if (rawState != lastRawState) {
+        lastDebounceTime = now;
+        lastRawState = rawState;
     }
-    if (!ok.pressed()) suppressOk = false;
 
-    bool _up  = digitalRead(UP_BTN)  == BTN_ACT;
-    bool _dn  = digitalRead(DW_BTN)  == BTN_ACT;
-    bool _l   = digitalRead(L_BTN)   == BTN_ACT;
-    bool _r   = digitalRead(R_BTN)   == BTN_ACT;
-    bool _esc = digitalRead(ESC_BTN) == BTN_ACT;
+    if ((now - lastDebounceTime) >= DEBOUNCE_MS) {
+        if (rawState != stableState) {
+            stableState = rawState;
 
-    if (!(_up || _dn || _l || _r || _esc)) return;
-    if (now - tm < 150 && !LongPress) return;
+            if (stableState) {
+                // --- BẮT ĐẦU CHẠM TAY ---
+                if (wakeUpScreen()) {
+                    suppressTouch = true;
+                    isHolding = false;
+                    tapCount = 0;
+                    return;
+                }
+                suppressTouch = false;
+                pressStartTime = now;
+                isHolding = true;
+                backTriggered = false;
+            } else {
+                // --- THẢ TAY RA ---
+                if (suppressTouch) {
+                    suppressTouch = false;
+                    return;
+                }
+                if (isHolding) {
+                    unsigned long heldDuration = now - pressStartTime;
+                    isHolding = false;
 
-    tm = now;
-    if (wakeUpScreen()) return;
+                    if (!backTriggered) {
+                        if (heldDuration >= ENTER_HOLD_MS) {
+                            // Giữ 1s -> ENTER
+                            tapCount = 0;
+                            SelPress = true;
+                            AnyKeyPress = true;
+                        } else {
+                            // Chạm ngắn -> Đếm số lần chạm
+                            tapCount++;
+                            if (tapCount == 1) {
+                                lastTapReleaseTime = now;
+                            } else if (tapCount >= 2) {
+                                // Chạm đúp -> QUAY LẠI MỤC TRƯỚC
+                                tapCount = 0;
+                                PrevPress = true;
+                                UpPress = true;
+                                PrevPagePress = true;
+                                AnyKeyPress = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    AnyKeyPress = true;
+    // Đang giữ đủ 2 giây -> Kích hoạt BACK ngay lập tức
+    if (!suppressTouch && isHolding && !backTriggered && (now - pressStartTime >= BACK_HOLD_MS)) {
+        backTriggered = true;
+        tapCount = 0;
+        EscPress = true;
+        AnyKeyPress = true;
+    }
 
-    if (_up)  { UpPress = true;   PrevPagePress = true; }
-    if (_dn)  { DownPress = true; NextPagePress = true; }
-    if (_l)   { PrevPress = true; }
-    if (_r)   { NextPress = true; }
-    if (_esc) { EscPress  = true; }
+    // Hết thời gian chờ chạm đúp (320ms) mà chỉ có 1 chạm -> LỰA (Xuống)
+    if (!suppressTouch && !isHolding && tapCount == 1 && (now - lastTapReleaseTime >= DOUBLE_TAP_WINDOW)) {
+        tapCount = 0;
+        NextPress = true;
+        DownPress = true;
+        NextPagePress = true;
+        AnyKeyPress = true;
+    }
 }
 
 /***************************************************************************************
 ** Function name: powerOff()
-** Description:   Deep sleep, wake up with the UP button (GPIO15).
-**                On the ESP32-S3 only RTC GPIOs 0-21 can wake the chip, so OK (GPIO40)
-**                cannot be used as the wake-up button.
+** Description:   Deep sleep, chạm TTP223 (GPIO 4 - mức HIGH) để đánh thức lại
 ***************************************************************************************/
 void powerOff() {
-    const gpio_num_t wakePin = static_cast<gpio_num_t>(UP_BTN);
-    // The OLED keeps its last frame while the ESP32 sleeps, so blank it first.
+    const gpio_num_t wakePin = static_cast<gpio_num_t>(SEL_BTN);
     tft.fillScreen(TFT_BLACK);
-    // Going to sleep with UP held would wake the chip again immediately.
-    while (digitalRead(UP_BTN) == BTN_ACT) delay(10);
-    if (esp_sleep_enable_ext0_wakeup(wakePin, 0) != ESP_OK) {
-        Serial.println("powerOff: UP (GPIO15) cannot be set as wake-up pin");
+    while (digitalRead(SEL_BTN) == BTN_ACT) delay(10);
+    if (esp_sleep_enable_ext0_wakeup(wakePin, 1) != ESP_OK) {
+        Serial.println("powerOff: SEL_BTN (GPIO4) cannot be set as wake-up pin");
         requestCompactMenuRedraw();
         return;
     }
-    // Keep UP pulled high in deep sleep; the button pulls it low to wake.
-    rtc_gpio_pullup_en(wakePin);
-    rtc_gpio_pulldown_dis(wakePin);
+    rtc_gpio_pullup_dis(wakePin);
+    rtc_gpio_pulldown_en(wakePin);
     esp_deep_sleep_start();
 }
 
 /***************************************************************************************
 ** Function name: checkReboot()
-** Description:   Holding OK + BACK together for 3 seconds powers the device off
-**                (deep sleep). Press UP to wake it again.
 ***************************************************************************************/
 void checkReboot() {
+#if ESC_BTN >= 0
     if (digitalRead(SEL_BTN) != BTN_ACT || digitalRead(ESC_BTN) != BTN_ACT) return;
-
     uint32_t holdStart = millis();
     int countDown = 0;
-
     while (digitalRead(SEL_BTN) == BTN_ACT && digitalRead(ESC_BTN) == BTN_ACT) {
         uint32_t elapsed = millis() - holdStart;
         if (elapsed > 500) {
@@ -166,13 +224,12 @@ void checkReboot() {
         }
         delay(20);
     }
-    // Clear the countdown text if the buttons were released
     if (countDown > 0) {
         tft.fillRect(0, 5, tftWidth, 18, bruceConfig.bgColor);
         drawStatusBar();
 #if defined(UI_COMPACT) && UI_COMPACT
-        // The cleared strip also covers the top of the menu icon; redraw the whole menu.
         requestCompactMenuRedraw();
 #endif
     }
+#endif
 }
